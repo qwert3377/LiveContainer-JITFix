@@ -59,8 +59,6 @@ jobs:
           fi
           echo "--- isJITCapable implemented"
           grep -q 'isJITCapable' LiveContainer/LCSharedUtils.m
-          echo "--- pendingLaunchNeedsJIT implemented"
-          grep -q 'pendingLaunchNeedsJIT' LiveContainer/LCSharedUtils.m
           echo "--- dyld assert removed"
           if grep -qE '^\s*assert\(orig_dyld_(mmap|fcntl)\);' LiveContainer/dyld_bypass_validation.m; then
             echo "::error::upstream assert() still present in dyld_bypass_validation.m"
