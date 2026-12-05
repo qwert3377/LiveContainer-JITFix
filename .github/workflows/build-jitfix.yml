@@ -69,11 +69,11 @@ jobs:
       - name: Archive
         run: |
           set -o pipefail
+          # -destination already implies the architecture; passing -arch as well makes
+          # xcodebuild abort with "destination implies architecture".
           xcodebuild archive \
             -project LiveContainer.xcodeproj \
             -scheme "$scheme" \
-            -sdk iphoneos \
-            -arch arm64 \
             -configuration Release \
             -destination 'generic/platform=iOS' \
             -archivePath "$archive_path.xcarchive" \
