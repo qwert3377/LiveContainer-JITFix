@@ -123,9 +123,9 @@ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
     return [nud objectForKey:@"LCCertificatePassword"];
 }
 
-// JITFIX: TrollStore-signed builds carry get-task-allow + (optionally) dynamic-codesigning.
-// When the process really owns dynamic-codesigning, mmap(PROT_EXEC) / JIT pages are allowed
-// by the kernel without any debugger attached, so we must not treat "no CS_DEBUGGED" as "no JIT".
+// JITFIX: informational only. On iOS 15+ / A12+ this entitlement is banned by AMFI and an
+// app carrying it crashes on launch (see TrollStore's README), so it must never be used as
+// a JIT source. Kept so the diagnostics row can prove the entitlement is absent.
 + (BOOL)hasDynamicCodesigningEntitlement {
 #if TARGET_OS_MACCATALYST || TARGET_OS_SIMULATOR
     return NO;
@@ -157,42 +157,27 @@ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
 #else
     // 1. jailbreak systemhook gives us everything, keep upstream behaviour
     if (access("/usr/lib/systemhook.dylib", R_OK) == 0) return YES;
-    // 2. debugger attached (TrollStore JIT / StikDebug / SideJITServer all end up here)
+    // 2. debugger attached. TrollStore's apple-magnifier://enable-jit works by attaching a
+    //    debugger, so this is the *only* JIT source available to a TrollStore install, and
+    //    it is lost the moment the process dies -- hence the relaunch dance.
     int flags = 0;
     if (csops(getpid(), 0, &flags, sizeof(flags)) == 0 && (flags & CS_DEBUGGED)) return YES;
-    // 3. TrollStore/TrollStoreLite style ad-hoc signature that carries dynamic-codesigning
-    if ([self hasDynamicCodesigningEntitlement]) return YES;
-    // 4. we already bypassed dyld validation in this process, dyld will not ask again
+    // 3. dyld validation already bypassed in this process. The bypass patches dyld code
+    //    pages, which itself required JIT, so this cannot grant JIT where there was none;
+    //    it only records that the dyld hooks are installed.
     if (getenv("LC_DYLD_LV_BYPASSED")) return YES;
+    // NOTE: dynamic-codesigning is deliberately NOT consulted. It is banned on iOS 15+/A12+,
+    // and shipping it makes the app crash on launch instead of granting JIT.
     return NO;
 #endif
 }
 
-// JITFIX: does the guest app we are about to launch actually need JIT?
-// Upstream never asked this question: launchToGuestAppWithClassicMode: killed itself and
-// handed off to TrollStore for *every* app, so a plain non-JIT app also did the
-// "jump to TrollStore" dance and often never came back.
-+ (BOOL)pendingLaunchNeedsJIT {
-    NSString *selected = [lcUserDefaults objectForKey:@"selected"];
-    if (selected.length == 0) {
-        // SideStore / relaunch-into-self style launches: nothing selected, treat as needing JIT
-        // so we keep upstream behaviour for that path.
-        return YES;
-    }
-    // findBundleWithBundleId: dereferences isSharedAppOut unconditionally, so never pass NULL.
-    bool isShared = false;
-    NSBundle *appBundle = [self findBundleWithBundleId:selected isSharedAppOut:&isShared];
-    if (!appBundle) return YES;
-    NSDictionary *appInfo = [NSDictionary dictionaryWithContentsOfFile:
-        [appBundle.bundlePath stringByAppendingPathComponent:@"LCAppInfo.plist"]];
-    if (!appInfo) return YES;
-    if ([appInfo[@"is32bit"] boolValue]) return YES;
-    return [appInfo[@"isJITNeeded"] boolValue];
-}
-
+// JITFIX: without a certificate, guest binaries are never re-signed
+// (LCAppInfo signApp returns early when certificatePassword is nil), so the only thing
+// that lets them load is init_bypassDyldLibValidation(), which patches dyld code pages
+// and therefore needs JIT. So the TrollStore hand-off is mandatory on this setup for
+// *every* guest, not just the ones flagged isJITNeeded. Do not gate it.
 + (BOOL)launchToGuestAppWithClassicMode:(NSUInteger)classicMode {
-    BOOL needJIT = [self pendingLaunchNeedsJIT];
-
     void (^killSelf)(void) = ^{
         __asm__ __volatile__ (
                               "mov x0, #31\n"
@@ -202,33 +187,34 @@ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
         raise(SIGKILL);
     };
 
-    // JITFIX: only do the TrollStore JIT hand-off when
-    //   1. the guest app really needs JIT, and
-    //   2. this process does not already have JIT (dynamic-codesigning / CS_DEBUGGED / JB).
-    if (!self.certificatePassword && needJIT && ![self isJITCapable]) {
+    if (!self.certificatePassword) {
         NSString *tsPath = [NSString stringWithFormat:@"%@/../_TrollStore", NSBundle.mainBundle.bundlePath];
         if (!access(tsPath.UTF8String, F_OK)) {
-            NSLog(@"[JITFIX] guest needs JIT and we have none, asking TrollStore for JIT");
-            NSURL *launchURL = [NSURL URLWithString:[NSString stringWithFormat:
-                @"apple-magnifier://enable-jit?bundle-id=%@", NSBundle.mainBundle.bundleIdentifier]];
-            UIApplication *application = [NSClassFromString(@"UIApplication") sharedApplication];
-            __block BOOL opened = NO;
-            [application openURL:launchURL options:@{} completionHandler:^(BOOL success) {
-                opened = success;
-                if (success) {
-                    killSelf();
-                } else {
-                    // JITFIX: TrollStore refused (scheme disabled / unsupported version).
-                    // Killing ourselves here just made the app disappear, so keep going
-                    // and let the guest try to run as-is.
-                    NSLog(@"[JITFIX] TrollStore JIT hand-off refused, continuing without it");
-                }
-            }];
-            return YES;
+            // JITFIX: if we already hold JIT there is nothing to ask TrollStore for; skipping
+            // the round trip is what removes the "jumps out every time" behaviour on builds
+            // that were launched with JIT already (TrollStore relaunch, debugger, jailbreak).
+            if ([self isJITCapable]) {
+                NSLog(@"[JITFIX] already JIT-capable, skipping TrollStore round trip");
+            } else {
+                NSLog(@"[JITFIX] no JIT, asking TrollStore then relaunching");
+                NSURL *launchURL = [NSURL URLWithString:[NSString stringWithFormat:
+                    @"apple-magnifier://enable-jit?bundle-id=%@", NSBundle.mainBundle.bundleIdentifier]];
+                UIApplication *application = [NSClassFromString(@"UIApplication") sharedApplication];
+                [application openURL:launchURL options:@{} completionHandler:^(BOOL success) {
+                    if (success) {
+                        killSelf();
+                    } else {
+                        // JITFIX: upstream killed the process even when the hand-off failed,
+                        // which is why the app just vanished instead of showing an error.
+                        NSLog(@"[JITFIX] TrollStore refused the JIT request; check that "
+                              @"TrollStore >= 2.0.12 has the apple-magnifier URL scheme enabled");
+                    }
+                }];
+                return YES;
+            }
+        } else {
+            NSLog(@"[JITFIX] no JIT and no TrollStore at %@", tsPath);
         }
-        NSLog(@"[JITFIX] guest needs JIT but TrollStore is not present");
-    } else if (!self.certificatePassword) {
-        NSLog(@"[JITFIX] no bounce needed (needJIT=%d capable=%d)", needJIT, [self isJITCapable]);
     }
 
     int tries = 2;
@@ -244,8 +230,8 @@ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
         [workspace openApplicationWithBundleIdentifier:NSUserDefaults.lcMainBundle.bundleIdentifier
                                          configuration:configuration
                                      completionHandler:^(BOOL success, NSError* error) {
-            // JITFIX: upstream killed the process even when the relaunch failed, which
-            // produced a silent "app closed" with no guest app on screen.
+            // JITFIX: only die once the relaunch actually took, otherwise the screen just
+            // goes black with no guest app.
             if (success) {
                 killSelf();
             } else {

@@ -1,10 +1,16 @@
 name: Build JITFix IPA
 
-# TrollStore-oriented build:
-#  - dynamic-codesigning entitlement baked in, so a TrollStore-installed LiveContainer
-#    can map executable memory without any debugger attach
-#  - no certificate / no JITLess required
-#  - ad-hoc signed with ldid, packaged as a plain IPA you can hand to TrollStore
+# TrollStore-oriented build, no certificate / no JITLess required.
+#
+# IMPORTANT: dynamic-codesigning is deliberately NOT included. On iOS 15+ / A12+ AMFI
+# bans it and an app carrying it crashes on launch (TrollStore README, "Banned
+# entitlements"). JIT on this setup can only come from TrollStore attaching a debugger
+# via apple-magnifier://enable-jit, and that is per-process, so a cold start still has to
+# round-trip through TrollStore once. What this build fixes is everything around that:
+#  - already-JIT-capable processes skip the pointless round trip
+#  - a refused hand-off no longer SIGKILLs the app into a black screen
+#  - a failed relaunch no longer SIGKILLs the app
+#  - unrecognised dyld layouts log instead of aborting via assert()
 
 on:
   push:
@@ -46,8 +52,11 @@ jobs:
       - name: Verify patches are present
         run: |
           set -e
-          echo "--- dynamic-codesigning in entitlements.xml"
-          grep -q 'dynamic-codesigning' entitlements.xml
+          echo "--- dynamic-codesigning must NOT be present (banned on iOS 15+/A12+)"
+          if grep -q 'dynamic-codesigning' entitlements.xml LiveProcess/LiveProcess.entitlements; then
+            echo "::error::dynamic-codesigning is banned on iOS 15+/A12+ and crashes on launch"
+            exit 1
+          fi
           echo "--- isJITCapable implemented"
           grep -q 'isJITCapable' LiveContainer/LCSharedUtils.m
           echo "--- pendingLaunchNeedsJIT implemented"
@@ -120,9 +129,8 @@ jobs:
           fi
           plutil -lint build/entitlements-expanded.plist
 
-          # TrollStore only needs a valid ad-hoc signature + the entitlements we want the
-          # kernel to honour. dynamic-codesigning is the one that makes JIT work without
-          # a debugger, so it must survive into the final binary.
+          # TrollStore only needs a valid ad-hoc signature plus the entitlements it is
+          # allowed to preserve. dynamic-codesigning is banned here, so it must not appear.
           sign() {
             local target="$1"
             shift
@@ -134,8 +142,8 @@ jobs:
           # main app + every Mach-O under it, expanded entitlements for the main executable
           sign "$APP/LiveContainer" build/entitlements-expanded.plist
 
-          # LiveProcess.appex runs the guest app when multitasking support is on; it needs the
-          # same dynamic-codesigning grant or guest JIT dies there too.
+          # LiveProcess.appex runs the guest app when multitasking support is on; sign it with
+          # its own expanded entitlements for the same reason as the main executable.
           sed -e "s|\$(DEVELOPMENT_TEAM)|$TEAM|g" \
               -e "s|\$(PRODUCT_BUNDLE_IDENTIFIER)|com.kdt.livecontainer|g" \
               -e "s|\$(AppIdentifierPrefix)|$TEAM.|g" \
@@ -162,8 +170,11 @@ jobs:
 
           echo "--- entitlements actually embedded in the main executable"
           ldid -e "$APP/LiveContainer" | tee build/entitlements-final.plist
-          grep -q 'dynamic-codesigning' build/entitlements-final.plist
           grep -q 'get-task-allow' build/entitlements-final.plist
+          if grep -q 'dynamic-codesigning' build/entitlements-final.plist; then
+            echo "::error::dynamic-codesigning leaked into the shipped signature"
+            exit 1
+          fi
           if grep -q '\$(' build/entitlements-final.plist; then
             echo "::error::shipped entitlements still contain a placeholder"
             exit 1
@@ -192,8 +203,15 @@ jobs:
           tag_name: jitfix-${{ github.run_number }}
           name: JITFix build ${{ github.run_number }}
           body: |
-            TrollStore build: `dynamic-codesigning` entitlement baked in, no certificate,
-            no JITLess, guest apps no longer bounce to TrollStore for JIT.
+            TrollStore build, no certificate, no JITLess.
+
+            `dynamic-codesigning` is intentionally absent (banned on iOS 15+/A12+).
+            JIT still comes from TrollStore's apple-magnifier://enable-jit, which is
+            per-process, so a cold start still round-trips through TrollStore once.
+
+            Fixed: no pointless round trip when JIT is already held, no black-screen
+            SIGKILL when the hand-off or relaunch fails, no assert() abort on unknown
+            dyld layouts.
 
             Commit: ${{ github.sha }}
             sha256: see `sha256.txt` artifact
