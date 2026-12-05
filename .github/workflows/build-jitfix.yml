@@ -1,0 +1,164 @@
+name: Build JITFix IPA
+
+# TrollStore-oriented build:
+#  - dynamic-codesigning entitlement baked in, so a TrollStore-installed LiveContainer
+#    can map executable memory without any debugger attach
+#  - no certificate / no JITLess required
+#  - ad-hoc signed with ldid, packaged as a plain IPA you can hand to TrollStore
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      make_release:
+        description: Attach the IPA to a GitHub release
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  scheme: LiveContainer
+  archive_path: archive
+
+jobs:
+  build:
+    name: Archive and package
+    # macos-26 runners are arm64 and ship Xcode 26.x, which is what this project needs.
+    # The upstream xcode-27 runner label is not available to personal accounts.
+    runs-on: macos-26
+    steps:
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          sw_vers
+          uname -m
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Verify patches are present
+        run: |
+          set -e
+          echo "--- dynamic-codesigning in entitlements.xml"
+          grep -q 'dynamic-codesigning' entitlements.xml
+          echo "--- isJITCapable implemented"
+          grep -q 'isJITCapable' LiveContainer/LCSharedUtils.m
+          echo "--- pendingLaunchNeedsJIT implemented"
+          grep -q 'pendingLaunchNeedsJIT' LiveContainer/LCSharedUtils.m
+          echo "--- dyld assert removed"
+          if grep -qE '^\s*assert\(orig_dyld_(mmap|fcntl)\);' LiveContainer/dyld_bypass_validation.m; then
+            echo "::error::upstream assert() still present in dyld_bypass_validation.m"
+            exit 1
+          fi
+          echo "all patches present"
+
+      - name: Resolve Swift packages
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project LiveContainer.xcodeproj \
+            -scheme "$scheme" \
+            -derivedDataPath build/dd
+
+      - name: Archive
+        run: |
+          set -o pipefail
+          xcodebuild archive \
+            -project LiveContainer.xcodeproj \
+            -scheme "$scheme" \
+            -sdk iphoneos \
+            -arch arm64 \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$archive_path.xcarchive" \
+            -derivedDataPath build/dd \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            | tee build/archive.log | tail -n 80
+
+      - name: Confirm archive exists
+        run: |
+          set -e
+          test -d "$archive_path.xcarchive"
+          ls -la "$archive_path.xcarchive/Products/Applications"
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          brew install ldid
+          rm -rf Payload
+          cp -R "$archive_path.xcarchive/Products/Applications" Payload
+          APP="Payload/LiveContainer.app"
+          test -d "$APP"
+
+          # Xcode signed nothing (CODE_SIGNING_ALLOWED=NO); drop any stale signature dirs.
+          find Payload -type d -name '_CodeSignature' -prune -exec rm -rf {} + || true
+          find Payload -name 'embedded.mobileprovision' -delete || true
+
+          # TrollStore only needs a valid ad-hoc signature + the entitlements we want the
+          # kernel to honour. dynamic-codesigning is the one that makes JIT work without
+          # a debugger, so it must survive into the final binary.
+          sign() {
+            local target="$1"
+            shift
+            if [ -f "$target" ] && file "$target" | grep -q 'Mach-O'; then
+              ldid -S"$@" "$target"
+            fi
+          }
+
+          # main app + every Mach-O under it, entitlements.xml for the main executable
+          sign "$APP/LiveContainer" entitlements.xml
+          for exe in "$APP/PlugIns"/*/* ; do
+            [ -f "$exe" ] || continue
+            case "$exe" in *.plist|*.png|*.json|*.strings|*.car|*.nib) continue ;; esac
+            sign "$exe"
+          done
+          for fw in "$APP/Frameworks"/*.framework ; do
+            [ -d "$fw" ] || continue
+            name=$(basename "$fw" .framework)
+            sign "$fw/$name"
+          done
+          for dylib in "$APP/Frameworks"/*.dylib ; do
+            [ -f "$dylib" ] || continue
+            sign "$dylib"
+          done
+
+          echo "--- entitlements actually embedded in the main executable"
+          ldid -e "$APP/LiveContainer" | tee build/entitlements-final.plist
+          grep -q 'dynamic-codesigning' build/entitlements-final.plist
+          grep -q 'get-task-allow' build/entitlements-final.plist
+
+          zip -qry "LiveContainer-JITFix.ipa" Payload -x '._*' -x '.DS_Store' -x '__MACOSX*'
+          ls -l LiveContainer-JITFix.ipa
+          shasum -a 256 LiveContainer-JITFix.ipa | tee build/sha256.txt
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiveContainer-JITFix.ipa
+          path: |
+            LiveContainer-JITFix.ipa
+            build/sha256.txt
+            build/entitlements-final.plist
+            build/archive.log
+
+      - name: Attach to release
+        if: github.event_name == 'workflow_dispatch' && inputs.make_release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: jitfix-${{ github.run_number }}
+          name: JITFix build ${{ github.run_number }}
+          body: |
+            TrollStore build: `dynamic-codesigning` entitlement baked in, no certificate,
+            no JITLess, guest apps no longer bounce to TrollStore for JIT.
+
+            Commit: ${{ github.sha }}
+            sha256: see `sha256.txt` artifact
+          files: LiveContainer-JITFix.ipa
