@@ -102,6 +102,24 @@ jobs:
           find Payload -type d -name '_CodeSignature' -prune -exec rm -rf {} + || true
           find Payload -name 'embedded.mobileprovision' -delete || true
 
+          # ldid does no build-setting expansion, so $(DEVELOPMENT_TEAM) etc. would land in
+          # the shipped signature verbatim. Bake the same literals the upstream release uses
+          # (verified by dumping the entitlements of the official LiveContainer.ipa).
+          TEAM=AAAAA11111
+          BUNDLE_ID=com.kdt.livecontainer
+          sed -e "s|\$(DEVELOPMENT_TEAM)|$TEAM|g" \
+              -e "s|\$(PRODUCT_BUNDLE_IDENTIFIER)|$BUNDLE_ID|g" \
+              -e "s|\$(AppIdentifierPrefix)|$TEAM.|g" \
+              -e "s|\$(APP_GROUP_SIDESTORE)|group.com.SideStore.SideStore|g" \
+              -e "s|\$(APP_GROUP_ALTSTORE)|group.com.rileytestut.AltStore|g" \
+              entitlements.xml > build/entitlements-expanded.plist
+          echo "--- unresolved placeholders after expansion (must be empty)"
+          if grep -n '\$(' build/entitlements-expanded.plist; then
+            echo "::error::unexpanded build-setting placeholder left in entitlements"
+            exit 1
+          fi
+          plutil -lint build/entitlements-expanded.plist
+
           # TrollStore only needs a valid ad-hoc signature + the entitlements we want the
           # kernel to honour. dynamic-codesigning is the one that makes JIT work without
           # a debugger, so it must survive into the final binary.
@@ -113,11 +131,23 @@ jobs:
             fi
           }
 
-          # main app + every Mach-O under it, entitlements.xml for the main executable
-          sign "$APP/LiveContainer" entitlements.xml
+          # main app + every Mach-O under it, expanded entitlements for the main executable
+          sign "$APP/LiveContainer" build/entitlements-expanded.plist
+
+          # LiveProcess.appex runs the guest app when multitasking support is on; it needs the
+          # same dynamic-codesigning grant or guest JIT dies there too.
+          sed -e "s|\$(DEVELOPMENT_TEAM)|$TEAM|g" \
+              -e "s|\$(PRODUCT_BUNDLE_IDENTIFIER)|com.kdt.livecontainer|g" \
+              -e "s|\$(AppIdentifierPrefix)|$TEAM.|g" \
+              -e "s|\$(APP_GROUP_SIDESTORE)|group.com.SideStore.SideStore|g" \
+              -e "s|\$(APP_GROUP_ALTSTORE)|group.com.rileytestut.AltStore|g" \
+              LiveProcess/LiveProcess.entitlements > build/liveprocess-entitlements.plist
+          sign "$APP/PlugIns/LiveProcess.appex/LiveProcess" build/liveprocess-entitlements.plist
+
           for exe in "$APP/PlugIns"/*/* ; do
             [ -f "$exe" ] || continue
             case "$exe" in *.plist|*.png|*.json|*.strings|*.car|*.nib) continue ;; esac
+            case "$exe" in */LiveProcess) continue ;; esac
             sign "$exe"
           done
           for fw in "$APP/Frameworks"/*.framework ; do
@@ -134,6 +164,12 @@ jobs:
           ldid -e "$APP/LiveContainer" | tee build/entitlements-final.plist
           grep -q 'dynamic-codesigning' build/entitlements-final.plist
           grep -q 'get-task-allow' build/entitlements-final.plist
+          if grep -q '\$(' build/entitlements-final.plist; then
+            echo "::error::shipped entitlements still contain a placeholder"
+            exit 1
+          fi
+          grep -q "application-identifier</key>" build/entitlements-final.plist
+          grep -q "$TEAM.$BUNDLE_ID" build/entitlements-final.plist
 
           zip -qry "LiveContainer-JITFix.ipa" Payload -x '._*' -x '.DS_Store' -x '__MACOSX*'
           ls -l LiveContainer-JITFix.ipa
